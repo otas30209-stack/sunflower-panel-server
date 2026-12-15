@@ -34,6 +34,8 @@ QUICK_LINKS_FILE = WORKSPACE_DIR / 'quick_links.json'
 TASKS_CONFIG_FILE = WORKSPACE_DIR / 'tasks_config.json'
 BANNED_UIDS_FILE = WORKSPACE_DIR / 'banned_uids.json'
 DEBUG_FILES_FILE = WORKSPACE_DIR / 'debug_files.json'
+PYTHON_LICENSES_FILE = WORKSPACE_DIR / 'python_licenses.json'
+PYTHON_BUNDLE_FILE = WORKSPACE_DIR / 'python_bundle.json'
 
 for path, default in (
     (USERS_FILE, '{}'),
@@ -45,7 +47,9 @@ for path, default in (
     (QUICK_LINKS_FILE, '{"active": false, "telegram": "", "youtube": "", "login": "", "normal": "", "show_key_telegram": false}'),
     (TASKS_CONFIG_FILE, '{}'),
     (BANNED_UIDS_FILE, '[]'),
-    (DEBUG_FILES_FILE, '{}')
+    (DEBUG_FILES_FILE, '{}'),
+    (PYTHON_LICENSES_FILE, '{}'),
+    (PYTHON_BUNDLE_FILE, '{}'),
 ):
     if not path.exists():
         path.write_text(default, encoding='utf-8')

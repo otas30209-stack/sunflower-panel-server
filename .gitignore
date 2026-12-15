@@ -17,6 +17,8 @@ server/workspace/server_logs.txt
 server/workspace/revoked_licenses.json
 server/workspace/quick_links.json
 server/workspace/banned_uids.json
+server/workspace/python_licenses.json
+server/workspace/python_bundle.json
 
 .DS_Store
 Thumbs.db

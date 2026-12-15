@@ -11,12 +11,16 @@ import os
 import re
 import secrets
 import threading
+import time
 from datetime import datetime
 from io import BytesIO
 from urllib import request as urlrequest
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from Crypto.Cipher import AES
+from Crypto.Hash import SHA256
+from Crypto.PublicKey import RSA
+from Crypto.Signature import pss
 from Crypto.Util.Padding import pad, unpad
 from config import (
     HOST, PORT, ADMIN_TOKEN, SERVER_LICENSE_SECRET, SUPABASE_URL, SUPABASE_SERVICE_KEY,
@@ -27,6 +31,7 @@ from config import (
     REVOKED_LICENSES_FILE, QUICK_LINKS_FILE,
     ADMIN_ALLOWED_IPS, SESSION_TTL_SECONDS, ADMIN_RATE_LIMIT_PER_MIN, AUTH_RATE_LIMIT_PER_MIN,
     TASKS_CONFIG_FILE, BANNED_UIDS_FILE, DEBUG_FILES_FILE,
+    PYTHON_LICENSES_FILE, PYTHON_BUNDLE_FILE,
 )
 
 app = Flask(__name__)
@@ -39,6 +44,8 @@ MAX_SESSIONS_PER_USER = 20
 pending_client_commands = []
 pending_bot_commands = []
 request_buckets = {}
+python_auth_challenges = {}
+python_sessions = {}
 cloudflare_d1_table_ready = False
 last_bot_status = {
     'updated_at': '',
@@ -76,7 +83,21 @@ REMOTE_STATE_KEYS = {
     str(TASKS_CONFIG_FILE): 'tasks_config',
     str(BANNED_UIDS_FILE): 'banned_uids',
     str(DEBUG_FILES_FILE): 'debug_files',
+    str(PYTHON_LICENSES_FILE): 'python_licenses',
+    str(PYTHON_BUNDLE_FILE): 'python_bundle',
 }
+
+SUNFLOWER_RELEASE_PUBLIC_KEY = '''-----BEGIN PUBLIC KEY-----
+MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAy2T3ZhRjiHYBfVaqMenv
+20pTnFMQyGQ3Ff5CkDlFuPPnp+0SS5jSXi5yHcS37GkE/W18cSThunoGrnz4J0nF
+s+4X37d+U0sHSf+44A3YOkrUwNIwWVrIYu70ySMNbDURxhThzwgm/dpp/pAatLpM
+VCVCUxngZBbqpQd0e4Q5w7LQ5TIzGUI1TnRyFWiAaiW1WeGASa16CNcBfrZ6KPmi
+zT/iM4sYG4nCfyZALwGrlsatuSIdPqaAAjxC7kciR/g7HqEoWLqygShM6BRd0W4y
+Bdc2iA006aVOMvBpp1hGl6bn9dmd2h0IFUED+SnKqq00nrFqcg4jl4KJdcfvcqeq
+yQ0CJHsstabHVsWhQTzJslVYmazEYlnmTIvjmRsFiOtF9I9V6n5ECtjByn4QPwhv
+pezlzSMIBsHlbu0VSsWHv7W+QXoiO2nH94fyKKnyHX9VBItzrDecbcV9lLWnAd70
+Iq0ihmvAmHJ5pAhc0I/6LK/FmyzcS6MVjN/z7VGhHDJNAgMBAAE=
+-----END PUBLIC KEY-----'''
 
 BOT_TELEGRAM_I18N = {
     'tr': {
@@ -679,7 +700,7 @@ def harden_request_gate():
     if path.startswith('/admin/'):
         if not _rate_limit_ok('admin', ip, ADMIN_RATE_LIMIT_PER_MIN):
             return jsonify({'success': False, 'error': 'cok fazla istek'}), 429
-    elif path in {'/api/auth', '/api/heartbeat', '/api/client/command', '/api/debug-files/upload', '/api/telegram/register', '/api/telegram/screenshot', '/api/notice/next', '/api/notice/ack', '/api/tasks/analyze', '/api/tasks/config', '/api/bot/plan'}:
+    elif path.startswith('/api/python/') or path in {'/api/auth', '/api/heartbeat', '/api/client/command', '/api/debug-files/upload', '/api/telegram/register', '/api/telegram/screenshot', '/api/notice/next', '/api/notice/ack', '/api/tasks/analyze', '/api/tasks/config', '/api/bot/plan'}:
         if not _rate_limit_ok('api', ip, AUTH_RATE_LIMIT_PER_MIN):
             return jsonify({'success': False, 'error': 'cok fazla istek'}), 429
     return None
@@ -2291,6 +2312,390 @@ def admin_debug_files_list():
             })
     items.sort(key=lambda item: str(item.get('updated_at') or ''), reverse=True)
     return jsonify({'success': True, 'items': items})
+
+
+def _b64url_decode(value):
+    raw = str(value or '').encode('ascii')
+    return base64.urlsafe_b64decode(raw + b'=' * (-len(raw) % 4))
+
+
+def _canonical_digest(value):
+    def wire(item):
+        if isinstance(item, dict):
+            return {str(key): wire(val) for key, val in item.items()}
+        if isinstance(item, (list, tuple)):
+            return [wire(val) for val in item]
+        return item
+    raw = json.dumps(wire(value), ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    return hashlib.sha256(raw).hexdigest()
+
+
+def verify_sunflower_release(bundle):
+    try:
+        manifest_raw = _b64url_decode(bundle.get('release_manifest'))
+        signature = base64.b64decode(str(bundle.get('release_signature') or ''), validate=True)
+        pss.new(RSA.import_key(SUNFLOWER_RELEASE_PUBLIC_KEY), salt_bytes=32).verify(SHA256.new(manifest_raw), signature)
+        manifest = json.loads(manifest_raw.decode('utf-8'))
+        expected = {
+            'schema': 1, 'product': 'sunflower', 'version': str(bundle.get('version') or ''),
+            'release_sequence': int(bundle.get('release_sequence') or 0),
+            'release_id': str(bundle.get('release_id') or ''),
+            'published_at': str(bundle.get('published_at') or ''),
+            'source_sha256': hashlib.sha256(str(bundle.get('source') or '').encode('utf-8')).hexdigest(),
+            'catalog_sha256': _canonical_digest(bundle.get('brain_catalog') or {}),
+            'contract_sha256': _canonical_digest(bundle.get('runtime_contract') or {}),
+        }
+        return expected['release_sequence'] > 0 and all(str(manifest.get(k)) == str(v) for k, v in expected.items())
+    except Exception:
+        return False
+
+
+def load_python_licenses():
+    data = load_json(PYTHON_LICENSES_FILE, {})
+    return data if isinstance(data, dict) else {}
+
+
+def save_python_licenses(data):
+    save_json(PYTHON_LICENSES_FILE, data if isinstance(data, dict) else {})
+
+
+def load_python_bundle():
+    data = load_json(PYTHON_BUNDLE_FILE, {})
+    return data if isinstance(data, dict) else {}
+
+
+def save_python_bundle(data):
+    save_json(PYTHON_BUNDLE_FILE, data if isinstance(data, dict) else {})
+
+
+def python_bundle_meta():
+    bundle = load_python_bundle()
+    return {
+        'version': str(bundle.get('version') or ''),
+        'source_sha256': str(bundle.get('source_sha256') or ''),
+        'model_count': len(bundle.get('brain_catalog') or {}),
+        'product': 'sunflower',
+        'release_id': str(bundle.get('release_id') or ''),
+        'release_sequence': int(bundle.get('release_sequence') or 0),
+        'published_at': str(bundle.get('published_at') or ''),
+    }
+
+
+def find_python_license_by_key(key):
+    key_hash = hashlib.sha256(str(key or '').strip().encode('utf-8')).hexdigest()
+    for license_id, row in load_python_licenses().items():
+        stored_hash = str((row or {}).get('key_hash') or '')
+        if stored_hash and hmac.compare_digest(stored_hash, key_hash):
+            return str(license_id), dict(row or {})
+    return '', None
+
+
+def purge_python_sessions(license_id):
+    for token_hash, session in list(python_sessions.items()):
+        if str((session or {}).get('license_id') or '') == str(license_id or ''):
+            python_sessions.pop(token_hash, None)
+
+
+def require_python_session(token):
+    token_hash = hashlib.sha256(str(token or '').encode('utf-8')).hexdigest()
+    session = python_sessions.get(token_hash)
+    if not session or time.time() - float(session.get('created_at') or 0) > max(900, SESSION_TTL_SECONDS):
+        python_sessions.pop(token_hash, None)
+        return None, '', None, (jsonify({'success': False, 'error': 'Oturum gecersiz'}), 401)
+    license_id = str(session.get('license_id') or '')
+    row = dict(load_python_licenses().get(license_id) or {})
+    if not row or row.get('active') is False:
+        return None, license_id, row, (jsonify({'success': False, 'error': 'Key pasif veya gecersiz'}), 403)
+    if row.get('tamper_locked') is True:
+        return None, license_id, row, (jsonify({'success': False, 'error': 'BANNED'}), 423)
+    return session, license_id, row, None
+
+
+def verify_python_device_proof(data, device_id, commitment):
+    challenge_id = str(data.get('challenge_id') or '')
+    challenge = python_auth_challenges.pop(challenge_id, None)
+    if not challenge or time.time() - float(challenge.get('created_at') or 0) > 120:
+        raise ValueError('Cihaz dogrulama istegi suresi doldu')
+    proof_raw = _b64url_decode(data.get('proof_payload'))
+    proof = json.loads(proof_raw.decode('utf-8'))
+    expected = {
+        'challenge': str(challenge['challenge']), 'challenge_id': challenge_id,
+        'client_version': str(data.get('client_version') or ''), 'device_id': device_id,
+        'fragment_commitment': commitment, 'product': 'sunflower',
+    }
+    if challenge.get('device_id') != device_id or challenge.get('product') != 'sunflower':
+        raise ValueError('Cihaz istegi eslesmedi')
+    if any(str(proof.get(k)) != str(v) for k, v in expected.items()):
+        raise ValueError('Cihaz kaniti eslesmedi')
+    public_key = RSA.import_key(str(data.get('device_public_key') or '').encode('ascii'))
+    public_der = public_key.export_key(format='DER')
+    key_id = hashlib.sha256(public_der).hexdigest()
+    if not hmac.compare_digest(key_id, str(data.get('device_key_id') or '').lower()):
+        raise ValueError('Cihaz anahtari eslesmedi')
+    pss.new(public_key, salt_bytes=32).verify(
+        SHA256.new(proof_raw), base64.b64decode(str(data.get('proof_signature') or ''), validate=True)
+    )
+    return key_id, public_key.export_key().decode('ascii')
+
+
+def encrypt_python_bundle(bundle, session):
+    salt = secrets.token_urlsafe(24)
+    material = (
+        'nexus-dual-v1|' + str(session.get('key_hash') or '') + '|' +
+        str(session.get('fragment_commitment') or '') + '|' +
+        str(session.get('device_id') or '') + '|' + salt
+    ).encode('utf-8')
+    cipher = AES.new(hashlib.sha256(material).digest(), AES.MODE_GCM)
+    ciphertext, tag = cipher.encrypt_and_digest(json.dumps(bundle, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
+    return {
+        'algorithm': 'NEXUS-DUAL-AES-256-GCM', 'salt': salt,
+        'nonce': base64.b64encode(cipher.nonce).decode('ascii'),
+        'ciphertext': base64.b64encode(ciphertext).decode('ascii'),
+        'tag': base64.b64encode(tag).decode('ascii'),
+    }
+
+
+@app.post('/api/python/auth/challenge')
+def python_auth_challenge():
+    data = request.get_json(silent=True) or {}
+    product = str(data.get('product') or '').lower()
+    device_id = str(data.get('device_id') or '').lower()
+    if product != 'sunflower' or len(device_id) != 64 or any(ch not in '0123456789abcdef' for ch in device_id):
+        return jsonify({'success': False, 'error': 'Guvenli cihaz istegi gecersiz'}), 400
+    now = time.time()
+    for key, row in list(python_auth_challenges.items()):
+        if now - float((row or {}).get('created_at') or 0) > 120:
+            python_auth_challenges.pop(key, None)
+    challenge_id, challenge = secrets.token_urlsafe(24), secrets.token_urlsafe(48)
+    python_auth_challenges[challenge_id] = {'challenge': challenge, 'product': product, 'device_id': device_id, 'created_at': now}
+    return jsonify({'success': True, 'challenge_id': challenge_id, 'challenge': challenge, 'expires_in': 120})
+
+
+@app.post('/api/python/auth')
+def python_auth():
+    data = request.get_json(silent=True) or {}
+    if str(data.get('product') or '').lower() != 'sunflower':
+        return jsonify({'success': False, 'error': 'Urun kimligi gecersiz'}), 400
+    key = str(data.get('license_key') or '').strip()
+    device_id = str(data.get('device_id') or '').lower()
+    disk_hwid = str(data.get('disk_hwid') or '').lower()
+    commitment = str(data.get('fragment_commitment') or '').lower()
+    license_id, row = find_python_license_by_key(key)
+    if not row or row.get('active') is False:
+        return jsonify({'success': False, 'error': 'Key pasif veya gecersiz'}), 403
+    if row.get('tamper_locked') is True:
+        return jsonify({'success': False, 'error': 'BANNED'}), 423
+    if len(device_id) != 64 or len(commitment) != 64:
+        return jsonify({'success': False, 'error': 'Cihaz/lisans bilgisi eksik'}), 400
+    try:
+        device_key_id, device_public_key = verify_python_device_proof(data, device_id, commitment)
+    except Exception:
+        return jsonify({'success': False, 'error': 'Cihaz imzasi gecersiz'}), 401
+    bound_device = str(row.get('device_id') or '').lower()
+    bound_disk = str(row.get('disk_hwid') or '').lower()
+    bound_key = str(row.get('device_key_id') or '').lower()
+    if bound_device and not hmac.compare_digest(bound_device, device_id):
+        return jsonify({'success': False, 'error': 'Lisans baska cihaza bagli'}), 403
+    if bound_disk and disk_hwid and not hmac.compare_digest(bound_disk, disk_hwid):
+        return jsonify({'success': False, 'error': 'Disk HWID eslesmedi'}), 403
+    if bound_key and not hmac.compare_digest(bound_key, device_key_id):
+        same_machine = bool(bound_device and bound_disk and disk_hwid and hmac.compare_digest(bound_device, device_id) and hmac.compare_digest(bound_disk, disk_hwid))
+        if not same_machine:
+            return jsonify({'success': False, 'error': 'Lisans baska cihaz anahtarina bagli'}), 403
+        purge_python_sessions(license_id)
+        row['device_key_rotated_at'] = datetime.now().isoformat()
+    row.update({
+        'device_id': device_id, 'disk_hwid': disk_hwid,
+        'device_name': str(data.get('device_name') or '')[:100],
+        'device_key_id': device_key_id, 'device_public_key': device_public_key,
+        'last_login': datetime.now().isoformat(), 'last_heartbeat': datetime.now().isoformat(), 'status': 'online',
+    })
+    licenses = load_python_licenses(); licenses[license_id] = row; save_python_licenses(licenses)
+    token = secrets.token_urlsafe(40)
+    python_sessions[hashlib.sha256(token.encode()).hexdigest()] = {
+        'license_id': license_id, 'device_id': device_id,
+        'key_hash': hashlib.sha256(key.encode()).hexdigest(),
+        'fragment_commitment': commitment, 'created_at': time.time(), 'device_key_id': device_key_id,
+    }
+    return jsonify({'success': True, 'session_token': token, 'client_name': row.get('client_name') or 'Sunflower User', 'bundle_meta': python_bundle_meta()})
+
+
+@app.post('/api/python/update-ticket')
+def python_update_ticket():
+    data = request.get_json(silent=True) or {}
+    session, _license_id, _row, error = require_python_session(data.get('session_token'))
+    if error: return error
+    ticket = secrets.token_urlsafe(48)
+    session['update_ticket_hash'] = hashlib.sha256(ticket.encode()).hexdigest()
+    session['update_ticket_expires'] = time.time() + 120
+    return jsonify({'success': True, 'update_ticket': ticket, 'expires_in': 120})
+
+
+@app.post('/api/python/update')
+def python_update():
+    data = request.get_json(silent=True) or {}
+    session, _license_id, _row, error = require_python_session(data.get('session_token'))
+    if error: return error
+    supplied = hashlib.sha256(str(data.get('update_ticket') or '').encode()).hexdigest()
+    stored = str(session.pop('update_ticket_hash', '') or '')
+    expires = float(session.pop('update_ticket_expires', 0) or 0)
+    if not stored or not hmac.compare_digest(stored, supplied) or time.time() > expires:
+        return jsonify({'success': False, 'error': 'Paket bileti gecersiz veya kullanilmis'}), 401
+    if not hmac.compare_digest(str(data.get('fragment_commitment') or '').lower(), str(session.get('fragment_commitment') or '')):
+        return jsonify({'success': False, 'error': 'Cihaz anahtar parcasi degisti'}), 403
+    bundle = load_python_bundle()
+    if not bundle.get('version') or not bundle.get('source') or not bundle.get('brain_catalog') or not bundle.get('runtime_contract'):
+        return jsonify({'success': False, 'error': 'Sunflower EXE bot paketi sunucuda eksik'}), 503
+    return jsonify({'success': True, 'bundle': encrypt_python_bundle(bundle, session), 'bundle_meta': python_bundle_meta()})
+
+
+@app.post('/api/python/update-meta')
+def python_update_meta():
+    data = request.get_json(silent=True) or {}
+    _session, _license_id, _row, error = require_python_session(data.get('session_token'))
+    if error: return error
+    return jsonify({'success': True, 'bundle_meta': python_bundle_meta()})
+
+
+@app.post('/api/python/heartbeat')
+def python_heartbeat():
+    data = request.get_json(silent=True) or {}
+    _session, license_id, row, error = require_python_session(data.get('session_token'))
+    if error: return error
+    row['last_heartbeat'] = datetime.now().isoformat(); row['status'] = 'online'
+    licenses = load_python_licenses(); licenses[license_id] = row; save_python_licenses(licenses)
+    return jsonify({'success': True, 'command': None, 'environment': 'SUNFLOWER EXE SERVER'})
+
+
+@app.post('/api/python/security/report')
+def python_security_report():
+    data = request.get_json(silent=True) or {}
+    _session, license_id, row, error = require_python_session(data.get('session_token'))
+    if error: return error
+    evidence_hash = str(data.get('evidence_hash') or '').lower()
+    if str(data.get('event_code') or '').upper() != 'DEVTOOLS_TARGET_CONFIRMED' or int(data.get('observed_count') or 0) < 2:
+        return jsonify({'success': False, 'error': 'Guvenlik kaniti yetersiz'}), 400
+    if len(evidence_hash) != 64 or any(ch not in '0123456789abcdef' for ch in evidence_hash):
+        return jsonify({'success': False, 'error': 'Guvenlik kaniti gecersiz'}), 400
+    row.update({'tamper_locked': True, 'tamper_code': 'F12_BANNED', 'tamper_at': datetime.now().isoformat(), 'tamper_evidence_hash': evidence_hash, 'status': 'f12_banned'})
+    licenses = load_python_licenses(); licenses[license_id] = row; save_python_licenses(licenses)
+    purge_python_sessions(license_id)
+    return jsonify({'success': True, 'locked': True, 'code': 'F12_BANNED'})
+
+
+@app.get('/admin/python-licenses')
+def admin_python_licenses():
+    if not check_admin(request): return jsonify({'success': False, 'error': 'yetkisiz'}), 401
+    rows = load_python_licenses()
+    safe = []
+    for license_id, row in rows.items():
+        item = dict(row or {}); item.pop('device_public_key', None); item.pop('key_hash', None)
+        item['license_id'] = str(license_id)
+        item['encrypted_license'] = decrypt_secret_value(item.get('encrypted_license'))
+        safe.append(item)
+    return jsonify({'success': True, 'licenses': safe})
+
+
+@app.post('/admin/python-license/create')
+def admin_python_license_create():
+    if not check_admin(request): return jsonify({'success': False, 'error': 'yetkisiz'}), 401
+    data = request.get_json(silent=True) or {}
+    key = str(data.get('encrypted_license') or data.get('key') or '').strip()
+    if not key:
+        key = 'PYS-' + '-'.join(secrets.token_hex(3).upper() for _ in range(4))
+    existing_id, _existing = find_python_license_by_key(key)
+    if existing_id:
+        return jsonify({'success': False, 'error': 'Bu key zaten kullaniliyor'}), 409
+    license_id = 'sun_' + secrets.token_hex(8)
+    row = {'license_id': license_id, 'client_name': str(data.get('client_name') or data.get('name') or license_id)[:120], 'key_hash': hashlib.sha256(key.encode()).hexdigest(), 'encrypted_license': encrypt_secret_value(key), 'active': True, 'status': 'active', 'platform': 'sunflower_desktop', 'created_at': datetime.now().isoformat(), 'device_id': '', 'disk_hwid': '', 'device_name': ''}
+    licenses = load_python_licenses(); licenses[license_id] = row; save_python_licenses(licenses)
+    visible = dict(row); visible.pop('key_hash', None); visible['encrypted_license'] = key
+    return jsonify({'success': True, 'license_id': license_id, 'encrypted_license': key, 'license': visible})
+
+
+def _python_admin_row(data):
+    license_id = str((data or {}).get('license_id') or '')
+    licenses = load_python_licenses(); row = dict(licenses.get(license_id) or {})
+    return license_id, row, licenses
+
+
+@app.post('/admin/python-license/state')
+def admin_python_license_state():
+    if not check_admin(request): return jsonify({'success': False, 'error': 'yetkisiz'}), 401
+    data = request.get_json(silent=True) or {}; license_id, row, licenses = _python_admin_row(data)
+    if not row: return jsonify({'success': False, 'error': 'Lisans bulunamadi'}), 404
+    row['active'] = bool(data.get('active', True)); row['status'] = 'active' if row['active'] else 'inactive'; licenses[license_id] = row; save_python_licenses(licenses)
+    if not row['active']: purge_python_sessions(license_id)
+    return jsonify({'success': True, 'license': row})
+
+
+@app.post('/admin/python-license/key')
+def admin_python_license_key():
+    if not check_admin(request): return jsonify({'success': False, 'error': 'yetkisiz'}), 401
+    data = request.get_json(silent=True) or {}; license_id, row, licenses = _python_admin_row(data)
+    if not row: return jsonify({'success': False, 'error': 'Lisans bulunamadi'}), 404
+    key = str(data.get('encrypted_license') or data.get('key') or '').strip()
+    if not key: return jsonify({'success': False, 'error': 'Yeni key bos olamaz'}), 400
+    other_id, _other = find_python_license_by_key(key)
+    if other_id and other_id != license_id:
+        return jsonify({'success': False, 'error': 'Bu key zaten kullaniliyor'}), 409
+    row['key_hash'] = hashlib.sha256(key.encode()).hexdigest()
+    row['encrypted_license'] = encrypt_secret_value(key)
+    for field in ('device_id', 'disk_hwid', 'device_name', 'device_key_id', 'device_public_key', 'first_device_bind_at', 'last_heartbeat'):
+        row.pop(field, None)
+    purge_python_sessions(license_id); licenses[license_id] = row; save_python_licenses(licenses)
+    visible = dict(row); visible.pop('key_hash', None); visible.pop('device_public_key', None); visible['encrypted_license'] = key
+    return jsonify({'success': True, 'license': visible})
+
+
+@app.post('/admin/python-license/device-reset')
+def admin_python_license_device_reset():
+    if not check_admin(request): return jsonify({'success': False, 'error': 'yetkisiz'}), 401
+    data = request.get_json(silent=True) or {}; license_id, row, licenses = _python_admin_row(data)
+    if not row: return jsonify({'success': False, 'error': 'Lisans bulunamadi'}), 404
+    for field in ('device_id', 'disk_hwid', 'device_name', 'device_key_id', 'device_public_key', 'first_device_bind_at', 'last_heartbeat'):
+        row.pop(field, None)
+    purge_python_sessions(license_id); licenses[license_id] = row; save_python_licenses(licenses)
+    return jsonify({'success': True, 'license': row})
+
+
+@app.post('/admin/python-license/tamper-unlock')
+def admin_python_license_tamper_unlock():
+    if not check_admin(request): return jsonify({'success': False, 'error': 'yetkisiz'}), 401
+    data = request.get_json(silent=True) or {}; license_id, row, licenses = _python_admin_row(data)
+    if not row: return jsonify({'success': False, 'error': 'Lisans bulunamadi'}), 404
+    for field in ('tamper_locked', 'tamper_code', 'tamper_at', 'tamper_evidence_hash'):
+        row.pop(field, None)
+    row['status'] = 'active' if row.get('active', True) else 'inactive'; purge_python_sessions(license_id); licenses[license_id] = row; save_python_licenses(licenses)
+    return jsonify({'success': True, 'license': row})
+
+
+@app.post('/admin/python-license/delete')
+def admin_python_license_delete():
+    if not check_admin(request): return jsonify({'success': False, 'error': 'yetkisiz'}), 401
+    data = request.get_json(silent=True) or {}; license_id, row, licenses = _python_admin_row(data)
+    if not row: return jsonify({'success': False, 'error': 'Lisans bulunamadi'}), 404
+    purge_python_sessions(license_id); licenses.pop(license_id, None); save_python_licenses(licenses)
+    return jsonify({'success': True})
+
+
+@app.post('/admin/python-bot')
+def admin_python_bot():
+    if not check_admin(request): return jsonify({'success': False, 'error': 'yetkisiz'}), 401
+    data = request.get_json(silent=True) or {}; bundle = dict(data.get('bundle') or {})
+    source = str(bundle.get('source') or '')
+    if not bundle.get('version') or not source or not bundle.get('brain_catalog') or not bundle.get('runtime_contract'):
+        return jsonify({'success': False, 'error': 'Sunflower EXE source/beyin/kontrat eksik'}), 400
+    if len(source.encode('utf-8')) > 7_000_000:
+        return jsonify({'success': False, 'error': 'Sunflower EXE paketi boyut sinirini asti'}), 413
+    bundle['product'] = 'sunflower'; bundle['client_id'] = 'nexus-sunflower-python'; bundle['source_sha256'] = hashlib.sha256(source.encode()).hexdigest()
+    if not verify_sunflower_release(bundle):
+        return jsonify({'success': False, 'error': 'Sunflower yayin imzasi gecersiz'}), 400
+    current = load_python_bundle()
+    if int(current.get('release_sequence') or 0) >= int(bundle.get('release_sequence') or 0):
+        return jsonify({'success': False, 'error': 'Eski veya tekrar kullanilan yayin sirasi reddedildi'}), 409
+    save_python_bundle(bundle)
+    return jsonify({'success': True, 'version': str(bundle.get('version') or ''), 'bundle_meta': python_bundle_meta()})
 
 
 @app.post('/check_command')
