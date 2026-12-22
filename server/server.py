@@ -52,6 +52,7 @@ remote_state_cache = {}
 remote_state_cache_lock = threading.RLock()
 REMOTE_STATE_CACHE_TTL_SECONDS = 60
 CRITICAL_REMOTE_STATE_KEYS = {'python_licenses', 'python_bundle'}
+SUNFLOWER_D1_STATE_FALLBACK_URL = 'https://sunflower-d1-state.otas30209.workers.dev'
 last_bot_status = {
     'updated_at': '',
     'status_text': 'Ready',
@@ -322,6 +323,11 @@ def _d1_state_enabled():
 
 def _normalized_d1_state_url():
     value = str(D1_STATE_API_URL or '').strip().rstrip('/')
+    # Render was once configured with the variable name itself instead of its
+    # value. Keep the product-specific durable endpoint as a safe fallback so
+    # license creation can never silently fall back to the ephemeral disk.
+    if not value or value.upper() == 'D1_STATE_API_URL':
+        return SUNFLOWER_D1_STATE_FALLBACK_URL
     if value and not value.lower().startswith(('http://', 'https://')):
         value = f'https://{value}'
     return value
