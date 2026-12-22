@@ -320,6 +320,13 @@ def _d1_state_enabled():
     return bool(D1_STATE_API_URL and D1_STATE_API_TOKEN)
 
 
+def _normalized_d1_state_url():
+    value = str(D1_STATE_API_URL or '').strip().rstrip('/')
+    if value and not value.lower().startswith(('http://', 'https://')):
+        value = f'https://{value}'
+    return value
+
+
 def _d1_state_headers():
     return {
         'Authorization': f'Bearer {D1_STATE_API_TOKEN}',
@@ -331,7 +338,7 @@ def _d1_get_state(state_key, default):
     if not _d1_state_enabled():
         return default
     try:
-        url = f"{D1_STATE_API_URL}/state/{quote(state_key)}"
+        url = f"{_normalized_d1_state_url()}/state/{quote(state_key)}"
         req = urlrequest.Request(url, headers=_d1_state_headers(), method='GET')
         with urlrequest.urlopen(req, timeout=20) as resp:
             payload = json.loads(resp.read().decode('utf-8') or '{}')
@@ -346,7 +353,7 @@ def _d1_set_state(state_key, value):
     if not _d1_state_enabled():
         return False
     body = json.dumps({'value': value}).encode('utf-8')
-    url = f"{D1_STATE_API_URL}/state/{quote(state_key)}"
+    url = f"{_normalized_d1_state_url()}/state/{quote(state_key)}"
     for attempt in range(1, 4):
         try:
             req = urlrequest.Request(url, data=body, headers=_d1_state_headers(), method='PUT')
@@ -1335,7 +1342,7 @@ def api_health():
 @app.get('/api/config-status')
 def api_config_status():
     token_text = str(ADMIN_TOKEN or '')
-    d1_host = urlparse(D1_STATE_API_URL).netloc if D1_STATE_API_URL else ''
+    d1_host = urlparse(_normalized_d1_state_url()).netloc if D1_STATE_API_URL else ''
     return jsonify({
         'success': True,
         'admin_token_set': bool(token_text),
@@ -1366,7 +1373,7 @@ def admin_persistence_probe():
         'worker_verified': bool(worker_verified),
         'direct_enabled': _cloudflare_d1_enabled(),
         'direct_verified': bool(direct_verified),
-        'd1_host': urlparse(D1_STATE_API_URL).netloc if D1_STATE_API_URL else '',
+        'd1_host': urlparse(_normalized_d1_state_url()).netloc if D1_STATE_API_URL else '',
     }), (200 if (worker_verified or direct_verified) else 503)
 
 
