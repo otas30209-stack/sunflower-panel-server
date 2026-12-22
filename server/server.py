@@ -4,6 +4,7 @@
 from flask import Flask, request, jsonify
 from flask_cors import CORS
 import base64
+import copy
 import hashlib
 import hmac
 import json
@@ -16,7 +17,7 @@ from datetime import datetime
 from io import BytesIO
 from urllib import request as urlrequest
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 from Crypto.Cipher import AES
 from Crypto.Hash import SHA256
 from Crypto.PublicKey import RSA
@@ -47,6 +48,10 @@ request_buckets = {}
 python_auth_challenges = {}
 python_sessions = {}
 cloudflare_d1_table_ready = False
+remote_state_cache = {}
+remote_state_cache_lock = threading.RLock()
+REMOTE_STATE_CACHE_TTL_SECONDS = 60
+CRITICAL_REMOTE_STATE_KEYS = {'python_licenses', 'python_bundle'}
 last_bot_status = {
     'updated_at': '',
     'status_text': 'Ready',
@@ -340,43 +345,93 @@ def _d1_get_state(state_key, default):
 def _d1_set_state(state_key, value):
     if not _d1_state_enabled():
         return False
+    body = json.dumps({'value': value}).encode('utf-8')
+    url = f"{D1_STATE_API_URL}/state/{quote(state_key)}"
+    for attempt in range(1, 4):
+        try:
+            req = urlrequest.Request(url, data=body, headers=_d1_state_headers(), method='PUT')
+            with urlrequest.urlopen(req, timeout=20) as resp:
+                payload = json.loads(resp.read().decode('utf-8') or '{}')
+            if payload.get('success'):
+                return True
+            log_event(f'D1 state save rejected ({state_key}) attempt={attempt}: {payload}')
+        except Exception as e:
+            log_event(f'D1 state save error ({state_key}) attempt={attempt}: {e}')
+        if attempt < 3:
+            time.sleep(0.35 * attempt)
+    return False
+
+
+def _state_equal(left, right):
     try:
-        body = json.dumps({'value': value}).encode('utf-8')
-        url = f"{D1_STATE_API_URL}/state/{quote(state_key)}"
-        req = urlrequest.Request(url, data=body, headers=_d1_state_headers(), method='PUT')
-        with urlrequest.urlopen(req, timeout=20) as resp:
-            payload = json.loads(resp.read().decode('utf-8') or '{}')
-        return bool(payload.get('success'))
-    except Exception as e:
-        log_event(f'D1 state save error ({state_key}): {e}')
-        return False
+        return json.dumps(left, ensure_ascii=False, sort_keys=True, separators=(',', ':')) == json.dumps(
+            right, ensure_ascii=False, sort_keys=True, separators=(',', ':')
+        )
+    except Exception:
+        return left == right
+
+
+def _cache_get_state(state_key):
+    with remote_state_cache_lock:
+        item = remote_state_cache.get(state_key)
+        if not item or time.time() - float(item.get('saved_at') or 0) > REMOTE_STATE_CACHE_TTL_SECONDS:
+            return None
+        return copy.deepcopy(item.get('value'))
+
+
+def _cache_set_state(state_key, value):
+    with remote_state_cache_lock:
+        remote_state_cache[state_key] = {'saved_at': time.time(), 'value': copy.deepcopy(value)}
 
 
 def load_json(path, default):
     state_key = REMOTE_STATE_KEYS.get(str(path))
     if state_key:
+        cached = _cache_get_state(state_key)
+        if cached is not None:
+            return cached
         remote = _cloudflare_d1_get_state(state_key, None)
         if remote is not None:
+            _cache_set_state(state_key, remote)
             return remote
         remote = _d1_get_state(state_key, None)
         if remote is not None:
+            _cache_set_state(state_key, remote)
             return remote
         remote = _supabase_get_state(state_key, None)
         if remote is not None:
+            _cache_set_state(state_key, remote)
             return remote
     try:
-        return json.loads(path.read_text(encoding='utf-8'))
+        local = json.loads(path.read_text(encoding='utf-8'))
+        if state_key:
+            _cache_set_state(state_key, local)
+        return local
     except Exception:
         return default
 
 
 def save_json(path, data):
     state_key = REMOTE_STATE_KEYS.get(str(path))
-    if state_key:
-        _cloudflare_d1_set_state(state_key, data)
-        _d1_set_state(state_key, data)
-        _supabase_set_state(state_key, data)
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+    if state_key:
+        saved_direct = _cloudflare_d1_set_state(state_key, data)
+        saved_worker = _d1_set_state(state_key, data)
+        saved_supabase = _supabase_set_state(state_key, data)
+        remote_configured = _cloudflare_d1_enabled() or _d1_state_enabled() or _supabase_enabled()
+        if state_key in CRITICAL_REMOTE_STATE_KEYS:
+            if not remote_configured:
+                raise RuntimeError(f'Kalici depo yapilandirilmamis: {state_key}')
+            verified = False
+            if saved_worker:
+                verified = _state_equal(_d1_get_state(state_key, None), data)
+            elif saved_direct:
+                verified = _state_equal(_cloudflare_d1_get_state(state_key, None), data)
+            elif saved_supabase:
+                verified = _state_equal(_supabase_get_state(state_key, None), data)
+            if not verified:
+                raise RuntimeError(f'Kalici depo yazma dogrulamasi basarisiz: {state_key}')
+        _cache_set_state(state_key, data)
 
 
 def encrypt_secret_value(value):
@@ -1280,6 +1335,7 @@ def api_health():
 @app.get('/api/config-status')
 def api_config_status():
     token_text = str(ADMIN_TOKEN or '')
+    d1_host = urlparse(D1_STATE_API_URL).netloc if D1_STATE_API_URL else ''
     return jsonify({
         'success': True,
         'admin_token_set': bool(token_text),
@@ -1288,8 +1344,30 @@ def api_config_status():
         'cloudflare_d1_enabled': _cloudflare_d1_enabled(),
         'd1_enabled': _d1_state_enabled(),
         'd1_url_set': bool(D1_STATE_API_URL),
+        'd1_host': d1_host,
         'supabase_enabled': _supabase_enabled(),
     })
+
+
+@app.post('/admin/persistence-probe')
+def admin_persistence_probe():
+    if not check_admin(request):
+        return jsonify({'success': False, 'error': 'yetkisiz'}), 401
+    probe = {'nonce': secrets.token_hex(12), 'created_at': datetime.now().isoformat()}
+    worker_saved = _d1_set_state('persistence_probe', probe)
+    worker_value = _d1_get_state('persistence_probe', None) if worker_saved else None
+    direct_saved = _cloudflare_d1_set_state('persistence_probe', probe)
+    direct_value = _cloudflare_d1_get_state('persistence_probe', None) if direct_saved else None
+    worker_verified = worker_saved and _state_equal(worker_value, probe)
+    direct_verified = direct_saved and _state_equal(direct_value, probe)
+    return jsonify({
+        'success': bool(worker_verified or direct_verified),
+        'worker_enabled': _d1_state_enabled(),
+        'worker_verified': bool(worker_verified),
+        'direct_enabled': _cloudflare_d1_enabled(),
+        'direct_verified': bool(direct_verified),
+        'd1_host': urlparse(D1_STATE_API_URL).netloc if D1_STATE_API_URL else '',
+    }), (200 if (worker_verified or direct_verified) else 503)
 
 
 @app.get('/api/public-links')
@@ -2516,6 +2594,7 @@ def python_auth():
         'license_id': license_id, 'device_id': device_id,
         'key_hash': hashlib.sha256(key.encode()).hexdigest(),
         'fragment_commitment': commitment, 'created_at': time.time(), 'device_key_id': device_key_id,
+        'last_persisted_heartbeat': time.time(),
     }
     return jsonify({'success': True, 'session_token': token, 'client_name': row.get('client_name') or 'Sunflower User', 'bundle_meta': python_bundle_meta()})
 
@@ -2560,10 +2639,15 @@ def python_update_meta():
 @app.post('/api/python/heartbeat')
 def python_heartbeat():
     data = request.get_json(silent=True) or {}
-    _session, license_id, row, error = require_python_session(data.get('session_token'))
+    session, license_id, row, error = require_python_session(data.get('session_token'))
     if error: return error
-    row['last_heartbeat'] = datetime.now().isoformat(); row['status'] = 'online'
-    licenses = load_python_licenses(); licenses[license_id] = row; save_python_licenses(licenses)
+    now = time.time()
+    # Heartbeats are frequent; keep liveness in memory and persist at most once
+    # every five minutes. This protects the D1 quota without weakening auth.
+    if now - float(session.get('last_persisted_heartbeat') or 0) >= 300:
+        row['last_heartbeat'] = datetime.now().isoformat(); row['status'] = 'online'
+        licenses = load_python_licenses(); licenses[license_id] = row; save_python_licenses(licenses)
+        session['last_persisted_heartbeat'] = now
     return jsonify({'success': True, 'command': None, 'environment': 'SUNFLOWER EXE SERVER'})
 
 
