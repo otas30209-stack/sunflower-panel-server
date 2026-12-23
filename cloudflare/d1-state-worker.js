@@ -10,7 +10,8 @@ export default {
       return handleLicenseAdmin(request, env, url.pathname);
     }
     const token = request.headers.get("Authorization") || "";
-    if (!env.STATE_TOKEN || token !== `Bearer ${env.STATE_TOKEN}`) return json({ success: false, error: "unauthorized" }, 401);
+    const stateAuthorized = (env.STATE_TOKEN && token === `Bearer ${env.STATE_TOKEN}`) || await isAdmin(request);
+    if (!stateAuthorized) return json({ success: false, error: "unauthorized" }, 401);
     const match = url.pathname.match(/^\/state\/([^/]+)$/);
     if (!match) return json({ success: false, error: "not_found" }, 404);
     const key = decodeURIComponent(match[1]);

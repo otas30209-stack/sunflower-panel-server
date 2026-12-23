@@ -318,7 +318,7 @@ def _cloudflare_d1_set_state(state_key, value):
 
 
 def _d1_state_enabled():
-    return bool(D1_STATE_API_URL and D1_STATE_API_TOKEN)
+    return bool(D1_STATE_API_URL and (D1_STATE_API_TOKEN or ADMIN_TOKEN))
 
 
 def _normalized_d1_state_url():
@@ -334,8 +334,14 @@ def _normalized_d1_state_url():
 
 
 def _d1_state_headers():
+    token = str(D1_STATE_API_TOKEN or '').strip()
+    if not token or token.upper() == 'D1_STATE_API_TOKEN':
+        return {
+            'X-Admin-Token': str(ADMIN_TOKEN or ''),
+            'Content-Type': 'application/json'
+        }
     return {
-        'Authorization': f'Bearer {D1_STATE_API_TOKEN}',
+        'Authorization': f'Bearer {token}',
         'Content-Type': 'application/json'
     }
 
